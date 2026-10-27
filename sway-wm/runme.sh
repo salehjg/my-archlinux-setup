@@ -249,17 +249,21 @@ QT_QPA_PLATFORM=wayland;xcb
 MOZ_ENABLE_WAYLAND=1
 EOF
 
-# ── GDM session (Intel iGPU only) ─────────────────────────
-section "Patching GDM session entry for Intel iGPU"
+# ── GDM session (GPU selection) ───────────────────────────
+section "Patching GDM session entry for GPU selection"
 
-# Wrapper script sets WLR_DRM_DEVICES to the Intel iGPU.
+# Wrapper script sets WLR_DRM_DEVICES to whichever GPUs the firmware exposes.
 # We use a script instead of inline env in the .desktop file
 # because the desktop entry format splits values on colons,
 # which breaks by-path device paths.
-SWAY_WRAPPER="/usr/local/bin/sway-igpu"
+SWAY_WRAPPER="/usr/local/bin/sway-gpu"
 # The wrapper detects GPU card devices dynamically at login time,
-# so it survives kernel upgrades that re-number /dev/dri/cardN.
-# Intel is listed first (primary renderer), NVIDIA second (HDMI/DP output).
+# so it survives kernel upgrades that re-number /dev/dri/cardN and
+# switching the GPU mode in the BIOS:
+#   Hybrid:   Intel listed first (primary renderer, internal panel),
+#             NVIDIA second (HDMI/DP output)
+#   Discrete: the iGPU is disabled and invisible, NVIDIA does everything
+sudo rm -f /usr/local/bin/sway-igpu   # previous Intel-only wrapper
 sudo tee "$SWAY_WRAPPER" > /dev/null <<'WRAPPER'
 #!/bin/sh
 find_gpu_card() {
@@ -279,16 +283,21 @@ find_gpu_card() {
 INTEL_CARD=$(find_gpu_card "0x8086")
 NVIDIA_CARD=$(find_gpu_card "0x10de")
 
-if [ -z "$INTEL_CARD" ]; then
-  echo "sway-igpu: Intel GPU not found" >&2
-  exit 1
-fi
-
-if [ -n "$NVIDIA_CARD" ]; then
+if [ -n "$INTEL_CARD" ] && [ -n "$NVIDIA_CARD" ]; then
+  MODE="hybrid"
   export WLR_DRM_DEVICES="${INTEL_CARD}:${NVIDIA_CARD}"
-else
+elif [ -n "$INTEL_CARD" ]; then
+  MODE="intel only"
   export WLR_DRM_DEVICES="${INTEL_CARD}"
+elif [ -n "$NVIDIA_CARD" ]; then
+  MODE="discrete"
+  export WLR_DRM_DEVICES="${NVIDIA_CARD}"
+else
+  # Nothing recognised: leave WLR_DRM_DEVICES unset and let wlroots pick
+  MODE="auto"
 fi
+# Shows up in `journalctl -b | grep sway-gpu`
+echo "sway-gpu: $MODE mode, WLR_DRM_DEVICES=${WLR_DRM_DEVICES:-<unset>}" >&2
 
 export WLR_RENDERER=vulkan
 exec sway --unsupported-gpu "$@"
@@ -298,8 +307,8 @@ info "Installed $SWAY_WRAPPER"
 
 SWAY_DESKTOP="/usr/share/wayland-sessions/sway.desktop"
 if [ -f "$SWAY_DESKTOP" ]; then
-  sudo sed -i "s|^Exec=.*|Exec=sway-igpu|" "$SWAY_DESKTOP"
-  info "Set sway.desktop to launch via sway-igpu wrapper"
+  sudo sed -i "s|^Exec=.*|Exec=sway-gpu|" "$SWAY_DESKTOP"
+  info "Set sway.desktop to launch via sway-gpu wrapper"
 fi
 
 # ── Portal config ─────────────────────────────────────────
@@ -644,6 +653,14 @@ mkdir -p ~/.config/waybar/scripts
 # Intel iGPU usage — reads from sysfs (no root needed on xe/i915)
 cat > ~/.config/waybar/scripts/gpu-intel.sh <<'EOF'
 #!/bin/bash
+# No Intel GPU (discrete mode, iGPU disabled in BIOS): print nothing so
+# waybar hides the module instead of showing "?%".
+has_igpu=false
+for p in /sys/bus/pci/devices/*; do
+  [[ $(<"$p/vendor") == 0x8086 && $(<"$p/class") == 0x0300* ]] && has_igpu=true
+done
+$has_igpu || exit 0
+
 intel_gpu_top -J -s 500 -n 1 2>/dev/null | python3 -c "
 import json, sys
 try:
