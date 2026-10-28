@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""llm — manage a llama.cpp router server and sync opencode configs to it.
+
+On the server (the GPU machine):
+  llm serve                         run the llama-server router (used by the systemd unit)
+  llm pull REPO:QUANT [--name N] [--ctx N] [--set key=value ...]   (ctx: default auto-fit)
+                                    register a model, download it, test-load it, sync opencode
+  llm rm NAME [--delete-files]      unregister a model (optionally delete its files)
+  llm ls                            list registered models and their status
+  llm sync [--default NAME]         point this machine's opencode at the local server
+  llm export                        print models/port/key as JSON (used by remote sync)
+
+On a client (any machine that can `ssh` to the server):
+  llm sync SSH_HOST [--default NAME]
+                                    fetch the model list + key over ssh and write opencode config.
+                                    SSH_HOST is whatever you type after `ssh` (alias from
+                                    ~/.ssh/config, hostname, user@host). It is remembered, so
+                                    later just run `llm sync`.
+  llm opencode [ARGS...]            open the ssh tunnel, run opencode, close the tunnel on exit
+  llm tunnel                        just hold the ssh tunnel open (reconnects; Ctrl-C to stop)
+  llm remote ARGS...                run `llm ARGS...` on the server over ssh, then sync
+                                    e.g. `llm remote pull unsloth/Qwen3-14B-GGUF:Q6_K`
+
+The server only listens on 127.0.0.1; no port is ever exposed. Clients reach it through an
+ssh port forward (`ssh -L`) using your existing ssh setup, and opencode on the client talks
+to the local end of that forward.
+
+Optional env vars:
+  LLM_PORT        server port on 127.0.0.1         (default 8080)
+  LLM_TUNNEL_PORT client: local end of the tunnel  (default 8080)
+  LLM_OPENCODE    opencode config file             (default ~/.config/opencode/opencode.json)
+"""
+import argparse
+import configparser
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CONF = HOME / ".config/llama"
+KEY_FILE = CONF / "api-key"          # server's own key
+PRESETS = CONF / "models.ini"        # server's model list
+CLIENT = CONF / "client.json"        # client: remembered ssh host
+OPENCODE = Path(os.environ.get("LLM_OPENCODE", HOME / ".config/opencode/opencode.json")).expanduser()
+PORT = int(os.environ.get("LLM_PORT", "8080"))
+TUNNEL_PORT = int(os.environ.get("LLM_TUNNEL_PORT", "8080"))
+BIND = "127.0.0.1"  # never expose the port; remote clients come in through an ssh tunnel
+LOCAL_URL = f"http://127.0.0.1:{PORT}"
+LLAMA_CACHE = os.environ.get("LLAMA_CACHE", "/workspace/03_models")
+SERVICE = "llama-server"
+REMOTE_LLM = "~/.local/bin/llm"      # where the script lives on the server
+
+# Applied to every model unless overridden per model. GPU layers, context size and MoE
+# expert offload are deliberately NOT set: llama.cpp's --fit (on by default) sizes whatever
+# is left unset to the free VRAM, so every model gets the most context that fits.
+DEFAULTS = {
+    "flash-attn": "on",
+    "cache-type-k": "q8_0",
+    "cache-type-v": "q8_0",
+    "parallel": "1",
+    "no-mmproj": "true",  # skip the vision projector: saves ~1.5 GB VRAM, opencode doesn't need it
+}
+FALLBACK_CTX = 32768                 # only used for opencode limits before a model was ever loaded
+FITTED = CONF / "fitted.json"        # context size the server actually chose, per model
+
+
+def die(msg):
+    sys.exit(f"llm: {msg}")
+
+
+# ---------- HTTP (server-local) ----------
+
+def http(method, path, body=None, timeout=10):
+    req = urllib.request.Request(LOCAL_URL + path, method=method)
+    if KEY_FILE.exists():
+        req.add_header("Authorization", f"Bearer {KEY_FILE.read_text().strip()}")
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, data, timeout=timeout) as r:
+        return json.load(r)
+
+
+def models():
+    return http("GET", "/v1/models")["data"]
+
+
+def wait_healthy(seconds=60):
+    for _ in range(seconds):
+        try:
+            if http("GET", "/health", timeout=2).get("status") == "ok":
+                return
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        time.sleep(1)
+    die(f"server did not come up; check `journalctl --user -u {SERVICE}`")
+
+
+def arg_value(args, flag):
+    """Value following `flag` in a router status args list."""
+    for i, a in enumerate(args[:-1]):
+        if a == flag:
+            return args[i + 1]
+    return None
+
+
+# ---------- presets ----------
+
+def load_presets():
+    cp = configparser.ConfigParser(interpolation=None, default_section="__none__")
+    cp.optionxform = str
+    if PRESETS.exists():
+        cp.read(PRESETS)
+    if not cp.has_section("*"):
+        cp.add_section("*")
+        for k, v in DEFAULTS.items():
+            cp.set("*", k, v)
+    return cp
+
+
+def save_presets(cp):
+    PRESETS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PRESETS.with_suffix(".tmp")
+    with open(tmp, "w") as f:
+        f.write("; Managed by `llm` (~/01_llm/bin/llm). [*] applies to every model.\n")
+        cp.write(f)
+    tmp.replace(PRESETS)
+
+
+def restart_server():
+    r = subprocess.run(["systemctl", "--user", "restart", SERVICE])
+    if r.returncode != 0:
+        die(f"could not restart {SERVICE}.service (is it installed? see setup.md)")
+    wait_healthy()
+
+
+def cache_size():
+    total = 0
+    for root, _, files in os.walk(LLAMA_CACHE):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def load_fitted():
+    try:
+        return json.loads(FITTED.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def record_fitted(name, n_ctx):
+    """Remember the context size the server picked (or was told) for `name`."""
+    fitted = load_fitted()
+    if n_ctx is None:
+        fitted.pop(name, None)
+    else:
+        fitted[name] = int(n_ctx)
+    FITTED.parent.mkdir(parents=True, exist_ok=True)
+    FITTED.write_text(json.dumps(fitted, indent=1) + "\n")
+
+
+def model_ctx(cp, name, fitted):
+    if cp.has_option(name, "ctx-size"):
+        return int(cp.get(name, "ctx-size"))
+    return fitted.get(name, FALLBACK_CTX)
+
+
+def export_info():
+    cp = load_presets()
+    fitted = load_fitted()
+    return {
+        "host": socket.gethostname(),
+        "port": PORT,
+        "key": KEY_FILE.read_text().strip() if KEY_FILE.exists() else None,
+        "models": [{"id": s, "ctx": model_ctx(cp, s, fitted)}
+                   for s in cp.sections() if s != "*"],
+    }
+
+
+# ---------- opencode ----------
+
+def write_opencode(info, base_url, key_file, default=None):
+    entries = {}
+    for m in info["models"]:
+        entries[m["id"]] = {
+            "name": f"{m['id']} @ {info['host']}",
+            "tool_call": True,
+            "reasoning": True,
+            "limit": {"context": m["ctx"], "output": min(8192, m["ctx"] // 4)},
+        }
+    if not entries:
+        die("server has no registered models")
+    provider = info["host"]
+
+    cfg = {}
+    if OPENCODE.exists():
+        try:
+            cfg = json.loads(OPENCODE.read_text())
+        except ValueError:
+            die(f"{OPENCODE} is not plain JSON; fix it or point LLM_OPENCODE elsewhere")
+        shutil.copy2(OPENCODE, OPENCODE.with_suffix(".json.bak"))
+    cfg.setdefault("$schema", "https://opencode.ai/config.json")
+    cfg.setdefault("provider", {})[provider] = {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": f"{provider} (llama.cpp)",
+        "options": {"baseURL": base_url + "/v1", "apiKey": "{file:" + str(key_file) + "}"},
+        "models": entries,
+    }
+    cur = cfg.get("model", "")
+    if default:
+        if default not in entries:
+            die(f"--default {default}: not on server ({', '.join(entries)})")
+        cfg["model"] = f"{provider}/{default}"
+    elif not cur or (cur.startswith(provider + "/") and cur.split("/", 1)[1] not in entries):
+        cfg["model"] = f"{provider}/{next(iter(entries))}"
+    OPENCODE.parent.mkdir(parents=True, exist_ok=True)
+    OPENCODE.write_text(json.dumps(cfg, indent=2) + "\n")
+    print(f"opencode: {provider} @ {base_url} -> {', '.join(entries)} (default {cfg['model']})")
+    return info["models"], cfg["model"]
+
+
+# ---------- client helpers ----------
+
+def saved_host():
+    if CLIENT.exists():
+        return json.loads(CLIENT.read_text()).get("ssh")
+    return None
+
+
+def saved_port():
+    if CLIENT.exists():
+        return json.loads(CLIENT.read_text()).get("port", PORT)
+    return PORT
+
+
+def port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def ssh_forward_argv(host, remote_port):
+    return ["ssh", "-N", "-n", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
+            "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:{remote_port}", host]
+
+
+def open_tunnel(host, remote_port):
+    """Start an ssh port forward in the background; None if one is already up."""
+    if port_open(TUNNEL_PORT):
+        return None
+    # keep ssh off the terminal: opencode owns stdin/tty, ssh must not read keystrokes
+    proc = subprocess.Popen(ssh_forward_argv(host, remote_port), stdin=subprocess.DEVNULL,
+                            start_new_session=True)
+    for _ in range(150):
+        if port_open(TUNNEL_PORT):
+            return proc
+        if proc.poll() is not None:
+            die(f"ssh tunnel to {host} failed (is local port {TUNNEL_PORT} free? "
+                "set LLM_TUNNEL_PORT to use another)")
+        time.sleep(0.1)
+    proc.terminate()
+    die(f"ssh tunnel to {host} did not come up")
+
+
+def sync_remote(host, default=None):
+    r = subprocess.run(["ssh", host, REMOTE_LLM, "export"], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"`ssh {host} {REMOTE_LLM} export` failed: {r.stderr.strip()}")
+    info = json.loads(r.stdout)
+    CONF.mkdir(parents=True, exist_ok=True)
+    CLIENT.write_text(json.dumps({"ssh": host, "port": info["port"]}) + "\n")
+    key_file = CONF / f"{info['host']}.key"
+    key_file.write_text((info["key"] or "") + "\n")
+    key_file.chmod(0o600)
+    # opencode only ever talks to the local end of the ssh tunnel
+    return write_opencode(info, f"http://127.0.0.1:{TUNNEL_PORT}", key_file, default)
+
+
+# ---------- commands ----------
+
+def cmd_serve(_):
+    if not PRESETS.exists():
+        save_presets(load_presets())
+    os.environ["LLAMA_CACHE"] = LLAMA_CACHE
+    argv = ["llama-server",
+            "--models-preset", str(PRESETS),
+            "--models-max", "1",  # one model in VRAM at a time; requests for another swap it in
+            "--host", BIND, "--port", str(PORT)]
+    if KEY_FILE.exists():
+        argv += ["--api-key-file", str(KEY_FILE)]
+    os.execvp(argv[0], argv)
+
+
+def cmd_export(_):
+    print(json.dumps(export_info()))
+
+
+def load_and_wait(name, on_fail):
+    """Ask the router to load `name` (downloading it if needed); return its meta."""
+    http("POST", "/models/load", {"model": name})
+    start, last = cache_size(), 0.0
+    while True:
+        m = next((m for m in models() if m["id"] == name), None)
+        status = m["status"]["value"] if m else "missing"
+        if m and m["status"].get("failed"):
+            status = "failed"
+        if status == "loaded":
+            return m.get("meta", {})
+        if status not in ("loading", "unloaded"):
+            on_fail(status)
+        if time.time() - last > 5:
+            got = (cache_size() - start) / 1e9
+            print(f"  {status} ... {got:.1f} GB downloaded so far", flush=True)
+            last = time.time()
+        time.sleep(2)
+
+
+def find_gguf(repo, quant):
+    """Path of the (first shard of the) downloaded GGUF for repo:quant, or None."""
+    snap = Path(LLAMA_CACHE) / ("models--" + repo.replace("/", "--")) / "snapshots"
+    hits = sorted(p for p in snap.glob("*/**/*.gguf")
+                  if quant.lower() in p.name.lower() and "mmproj" not in p.name)
+    return hits[0] if hits else None
+
+
+def gguf_kv(path, suffix):
+    """Value of the first GGUF metadata key ending in `suffix` (scalars only), or None."""
+    scalar = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
+              10: "Q", 11: "q", 12: "d"}
+    with open(path, "rb") as f:
+        rd = lambda fmt: struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))
+        if f.read(4) != b"GGUF":
+            return None
+        _, _, n_kv = rd("IQQ")
+
+        def string():
+            (n,) = rd("Q")
+            return f.read(n)
+
+        def skip(t):
+            if t == 8:
+                string()
+            elif t == 9:
+                at, n = rd("IQ")
+                if at == 8:
+                    for _ in range(n):
+                        string()
+                else:
+                    f.seek(struct.calcsize("<" + scalar[at]) * n, 1)
+            else:
+                f.seek(struct.calcsize("<" + scalar[t]), 1)
+
+        for _ in range(n_kv):
+            key = string().decode("utf-8", "replace")
+            (t,) = rd("I")
+            if key.endswith(suffix) and t in scalar:
+                return rd(scalar[t])[0]
+            skip(t)
+    return None
+
+
+def cmd_pull(a):
+    if ":" not in a.repo:
+        die("give the quant too, e.g. unsloth/Qwen3-14B-GGUF:Q6_K")
+    repo, quant = a.repo.rsplit(":", 1)
+    name = a.name or (repo.split("/")[-1].removesuffix("-GGUF").removesuffix("-gguf")
+                      + "-" + quant).lower()
+    if any(c in name for c in ":/[]"):
+        die(f"bad model name {name!r}: avoid ':', '/', '[' and ']'")
+    cp = load_presets()
+    existed = cp.has_section(name)
+    if not existed:
+        cp.add_section(name)
+    cp.set(name, "hf-repo", a.repo)
+    if a.ctx:
+        cp.set(name, "ctx-size", str(a.ctx))
+    else:
+        cp.remove_option(name, "ctx-size")  # let --fit pick the largest that fits
+    for kv in a.set or []:
+        k, _, v = kv.partition("=")
+        cp.set(name, k.strip(), v.strip())
+    save_presets(cp)
+    print(f"registered [{name}] -> {a.repo} (ctx {a.ctx or 'auto'}); restarting router")
+    restart_server()
+
+    def on_fail(status):
+        if not existed and not a.keep:
+            cp.remove_section(name)
+            save_presets(cp)
+            restart_server()
+        die(f"load failed ({status}); `journalctl --user -u {SERVICE} -n 80` for details"
+            + ("" if existed or a.keep else "; preset removed again"))
+
+    print("downloading (if needed) and test-loading on the GPU ...")
+    meta = load_and_wait(name, on_fail)
+
+    # Auto context: --fit keeps weights on the GPU and shrinks the context to make room.
+    # Right for dense models (CPU layers are slow), wrong for MoE models: moving their
+    # experts to CPU is cheap, so give them the model's full native context instead.
+    if not a.ctx and meta.get("n_ctx_train") and meta.get("n_ctx", 0) < meta["n_ctx_train"]:
+        gguf = find_gguf(repo, quant)
+        experts = gguf_kv(gguf, ".expert_count") if gguf else None
+        if experts:
+            print(f"MoE model ({experts} experts): using full context {meta['n_ctx_train']}, "
+                  "experts that don't fit go to system RAM")
+            cp.set(name, "ctx-size", str(meta["n_ctx_train"]))
+            save_presets(cp)
+            restart_server()
+            meta = load_and_wait(name, on_fail)
+
+    record_fitted(name, meta.get("n_ctx"))
+    print(f"loaded: {meta.get('n_params', 0) / 1e9:.1f}B params, "
+          f"{meta.get('size', 0) / 1e9:.1f} GB weights, ctx {meta.get('n_ctx')}"
+          f" (model max {meta.get('n_ctx_train')})")
+    write_opencode(export_info(), LOCAL_URL, KEY_FILE)
+
+
+def cmd_rm(a):
+    cp = load_presets()
+    if not cp.has_section(a.name):
+        die(f"no model named {a.name} in {PRESETS}")
+    repo = cp.get(a.name, "hf-repo", fallback="")
+    cp.remove_section(a.name)
+    save_presets(cp)
+    if a.delete_files and repo:
+        still_used = any(cp.get(s, "hf-repo", fallback="").split(":")[0] == repo.split(":")[0]
+                         for s in cp.sections())
+        d = Path(LLAMA_CACHE) / ("models--" + repo.split(":")[0].replace("/", "--"))
+        if still_used:
+            print(f"kept {d}: another preset uses the same repo")
+        elif d.exists():
+            shutil.rmtree(d)
+            print(f"deleted {d}")
+    record_fitted(a.name, None)
+    restart_server()
+    print(f"removed {a.name}")
+    write_opencode(export_info(), LOCAL_URL, KEY_FILE)
+
+
+def cmd_ls(_):
+    rows = [m for m in models() if m.get("source") == "preset"]
+    if not rows:
+        print("no models registered; `llm pull REPO:QUANT`")
+    fitted = load_fitted()
+    for m in rows:
+        args = m["status"].get("args", [])
+        n_ctx = m.get("meta", {}).get("n_ctx")
+        if n_ctx and fitted.get(m["id"]) != n_ctx:
+            record_fitted(m["id"], n_ctx)  # keep opencode limits in step with what fit chose
+        ctx = arg_value(args, "--ctx-size") or n_ctx or fitted.get(m["id"])
+        ctx = f"{ctx}" if ctx else "auto"
+        print(f"{m['id']:28} {m['status']['value']:9} ctx={ctx:7}"
+              f" {arg_value(args, '--hf-repo') or arg_value(args, '--model') or ''}")
+
+
+def cmd_sync(a):
+    host = a.host or saved_host()
+    if host:
+        models, current = sync_remote(host, a.default)
+    elif PRESETS.exists():
+        models, current = write_opencode(export_info(), LOCAL_URL, KEY_FILE, a.default)
+    else:
+        die("not a server and no server known yet: run `llm sync <ssh-host>`")
+    if not a.default:
+        print("\nmodels:")
+        for m in models:
+            mark = "*" if current.endswith("/" + m["id"]) else " "
+            print(f" {mark} {m['id']:<32} ctx {m['ctx']:,}")
+        print("\n(* = opencode default)  change it with: llm sync --default NAME")
+
+
+def cmd_tunnel(_):
+    host = saved_host()
+    if not host:
+        die("no server known yet: run `llm sync <ssh-host>` first")
+    argv = ssh_forward_argv(host, saved_port())
+    print(f"forwarding 127.0.0.1:{TUNNEL_PORT} -> {host}:127.0.0.1:{saved_port()} (Ctrl-C to stop)")
+    try:
+        while True:
+            subprocess.run(argv)
+            print("tunnel dropped; reconnecting in 3 s", file=sys.stderr)
+            time.sleep(3)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_opencode(a):
+    host = saved_host()
+    if not host:  # on the server itself: no tunnel needed
+        os.execvp("opencode", ["opencode"] + a.args)
+    proc = open_tunnel(host, saved_port())
+    try:
+        r = subprocess.run(["opencode"] + a.args)
+    finally:
+        if proc:
+            proc.terminate()
+    sys.exit(r.returncode)
+
+
+def cmd_remote(a):
+    host = saved_host()
+    if not host:
+        die("no server known yet: run `llm sync <ssh-host>` first")
+    if not a.args:
+        die("usage: llm remote pull|rm|ls ...")
+    r = subprocess.run(["ssh", "-t", host, REMOTE_LLM] + a.args)
+    if r.returncode != 0:
+        sys.exit(r.returncode)
+    if a.args[0] in ("pull", "rm"):
+        sync_remote(host)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="llm", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("serve").set_defaults(fn=cmd_serve)
+    sub.add_parser("export").set_defaults(fn=cmd_export)
+    s = sub.add_parser("pull")
+    s.add_argument("repo", help="hf repo with quant, e.g. unsloth/Qwen3-14B-GGUF:Q6_K")
+    s.add_argument("--name", help="model id shown in opencode (default: derived from repo)")
+    s.add_argument("--ctx", type=int, help="fixed context size (default: auto, the largest that fits)")
+    s.add_argument("--set", action="append", metavar="KEY=VALUE",
+                   help="extra llama-server option for this model, e.g. --set n-cpu-moe=20")
+    s.add_argument("--keep", action="store_true", help="keep the preset even if loading fails")
+    s.set_defaults(fn=cmd_pull)
+    s = sub.add_parser("rm")
+    s.add_argument("name")
+    s.add_argument("--delete-files", action="store_true")
+    s.set_defaults(fn=cmd_rm)
+    sub.add_parser("ls").set_defaults(fn=cmd_ls)
+    sub.add_parser("tunnel").set_defaults(fn=cmd_tunnel)
+    s = sub.add_parser("opencode")
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_opencode)
+    s = sub.add_parser("sync")
+    s.add_argument("host", nargs="?", help="ssh host of the server (client only; remembered)")
+    s.add_argument("--default", help="model id to make opencode's default")
+    s.set_defaults(fn=cmd_sync)
+    s = sub.add_parser("remote")
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_remote)
+    a = p.parse_args()
+    try:
+        a.fn(a)
+    except urllib.error.HTTPError as e:
+        die(f"{LOCAL_URL}: HTTP {e.code} {e.read().decode(errors='replace')[:200]}")
+    except urllib.error.URLError as e:
+        die(f"cannot reach {LOCAL_URL}: {e.reason}")
+
+
+if __name__ == "__main__":
+    main()
