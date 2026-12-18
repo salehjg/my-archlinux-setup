@@ -12,7 +12,8 @@ On the server (the GPU machine):
 
 On a client (any machine that can `ssh` to the server):
   llm sync SSH_HOST [--default NAME]
-                                    fetch the model list + key over ssh and write opencode config.
+                                    fetch the model list + key over ssh and write opencode config
+                                    (and ~/.continue/models/<server>.yaml if Continue is installed).
                                     SSH_HOST is whatever you type after `ssh` (alias from
                                     ~/.ssh/config, hostname, user@host). It is remembered, so
                                     later just run `llm sync`.
@@ -52,6 +53,7 @@ KEY_FILE = CONF / "api-key"          # server's own key
 PRESETS = CONF / "models.ini"        # server's model list
 CLIENT = CONF / "client.json"        # client: remembered ssh host
 OPENCODE = Path(os.environ.get("LLM_OPENCODE", HOME / ".config/opencode/opencode.json")).expanduser()
+CONTINUE = HOME / ".continue/models"  # Continue extension: written only if ~/.continue exists
 PORT = int(os.environ.get("LLM_PORT", "8080"))
 TUNNEL_PORT = int(os.environ.get("LLM_TUNNEL_PORT", "8080"))
 BIND = "127.0.0.1"  # never expose the port; remote clients come in through an ssh tunnel
@@ -231,7 +233,38 @@ def write_opencode(info, base_url, key_file, default=None):
     OPENCODE.parent.mkdir(parents=True, exist_ok=True)
     OPENCODE.write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"opencode: {provider} @ {base_url} -> {', '.join(entries)} (default {cfg['model']})")
+    write_continue(info, base_url, cfg["model"].removeprefix(provider + "/"))
     return info["models"], cfg["model"]
+
+
+# ---------- Continue (VS Code / JetBrains extension) ----------
+
+def write_continue(info, base_url, default):
+    """Write ~/.continue/models/<host>.yaml if Continue is installed. Continue loads every
+    file in that folder next to config.yaml, so the user's own config is never touched."""
+    if not CONTINUE.parent.is_dir():
+        return
+    q = json.dumps  # a JSON string is a valid YAML scalar: no escaping surprises
+    ordered = sorted(info["models"], key=lambda m: m["id"] != default)  # default first
+    lines = [f"# Managed by `llm sync`: rewritten on every sync. Holds the {info['host']} API key.",
+             f"name: {q(info['host'] + ' (llama.cpp)')}", "version: 1.0.0", "schema: v1", "models:"]
+    for m in ordered:
+        lines += [f"  - name: {q(m['id'] + ' @ ' + info['host'])}",
+                  "    provider: openai",
+                  f"    model: {q(m['id'])}",
+                  f"    apiBase: {q(base_url + '/v1')}",
+                  f"    apiKey: {q(info['key'] or '')}",
+                  "    roles: [chat, edit, apply]",
+                  "    capabilities: [tool_use]",
+                  "    defaultCompletionOptions:",
+                  f"      contextLength: {m['ctx']}",
+                  f"      maxTokens: {min(8192, m['ctx'] // 4)}"]
+    CONTINUE.mkdir(exist_ok=True)
+    path = CONTINUE / f"{info['host']}.yaml"
+    path.touch(mode=0o600, exist_ok=True)
+    path.chmod(0o600)
+    path.write_text("\n".join(lines) + "\n")
+    print(f"continue: {path}")
 
 
 # ---------- client helpers ----------

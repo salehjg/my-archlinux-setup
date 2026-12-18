@@ -101,6 +101,14 @@ When you switch models in opencode, darkserv swaps that model onto the GPU. The 
 
 ---
 
+## VS Code: Continue extension (`Continue.continue`)
+
+1. Install **Continue** from the VS Code extensions marketplace.
+2. Run `llm sync`, then `llm tunnel` (keep it running).
+3. In Continue, pick a `… @ darkserv` model.
+
+---
+
 ## If the remote can't connect
 
 | Problem | Fix |
