@@ -93,6 +93,10 @@ llm remote pull unsloth/Qwen3-14B-GGUF:Q6_K # add a model on darkserv, then sync
 llm remote rm <name> --delete-files
 ```
 
+On the remote, `llm pull`, `llm rm` and `llm ls` are forwarded to darkserv automatically, so `llm ls` works the same as `llm remote ls`.
+
+`pull` needs a Hugging Face **GGUF** repo with a quant: `OWNER/REPO-GGUF:QUANT`. Ollama tags such as `qwen3:14b` and MLX models (Apple Silicon only) don't work with llama.cpp and are refused before anything changes.
+
 When you switch models in opencode, darkserv swaps that model onto the GPU. The first reply after a switch takes about 20–30 s.
 
 ---

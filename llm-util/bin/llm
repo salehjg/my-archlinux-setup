@@ -20,6 +20,7 @@ On a client (any machine that can `ssh` to the server):
   llm tunnel                        just hold the ssh tunnel open (reconnects; Ctrl-C to stop)
   llm remote ARGS...                run `llm ARGS...` on the server over ssh, then sync
                                     e.g. `llm remote pull unsloth/Qwen3-14B-GGUF:Q6_K`
+  llm pull|rm|ls ...                same as `llm remote pull|rm|ls ...` (forwarded automatically)
 
 The server only listens on 127.0.0.1; no port is ever exposed. Clients reach it through an
 ssh port forward (`ssh -L`) using your existing ssh setup, and opencode on the client talks
@@ -34,6 +35,7 @@ import argparse
 import configparser
 import json
 import os
+import shlex
 import shutil
 import socket
 import struct
@@ -246,6 +248,17 @@ def saved_port():
     return PORT
 
 
+def on_client():
+    """True on a client: it knows a server over ssh and has no server key of its own."""
+    return saved_host() is not None and not KEY_FILE.exists()
+
+
+def forward():
+    """Run this same `llm` command on the server (pull/rm/ls typed on a client)."""
+    print(f"llm: this machine is a client; running it on {saved_host()}", file=sys.stderr)
+    cmd_remote(argparse.Namespace(args=sys.argv[1:]))
+
+
 def port_open(port):
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=1):
@@ -378,6 +391,12 @@ def cmd_pull(a):
     if ":" not in a.repo:
         die("give the quant too, e.g. unsloth/Qwen3-14B-GGUF:Q6_K")
     repo, quant = a.repo.rsplit(":", 1)
+    if "/" not in repo or "mlx" in repo.lower():
+        die(f"{a.repo!r} is not a Hugging Face GGUF repo. Give OWNER/REPO:QUANT, e.g. "
+            "unsloth/Qwen3-14B-GGUF:Q6_K (Ollama tags like qwen3:14b and MLX models don't work "
+            "with llama.cpp)")
+    if on_client():
+        return forward()
     name = a.name or (repo.split("/")[-1].removesuffix("-GGUF").removesuffix("-gguf")
                       + "-" + quant).lower()
     if any(c in name for c in ":/[]"):
@@ -431,6 +450,8 @@ def cmd_pull(a):
 
 
 def cmd_rm(a):
+    if on_client():
+        return forward()
     cp = load_presets()
     if not cp.has_section(a.name):
         die(f"no model named {a.name} in {PRESETS}")
@@ -453,6 +474,8 @@ def cmd_rm(a):
 
 
 def cmd_ls(_):
+    if on_client():
+        return forward()
     rows = [m for m in models() if m.get("source") == "preset"]
     if not rows:
         print("no models registered; `llm pull REPO:QUANT`")
@@ -518,7 +541,8 @@ def cmd_remote(a):
         die("no server known yet: run `llm sync <ssh-host>` first")
     if not a.args:
         die("usage: llm remote pull|rm|ls ...")
-    r = subprocess.run(["ssh", "-t", host, REMOTE_LLM] + a.args)
+    # quote the args: ssh hands them to the remote shell as one string (REMOTE_LLM needs its ~)
+    r = subprocess.run(["ssh", "-t", host, REMOTE_LLM] + [shlex.quote(x) for x in a.args])
     if r.returncode != 0:
         sys.exit(r.returncode)
     if a.args[0] in ("pull", "rm"):
