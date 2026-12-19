@@ -73,6 +73,9 @@ Update llama.cpp with `yay -Syu llama.cpp-cuda-aidock-bin`.
 | Qwen3.8 27B | `unsloth/Qwen3.8-27B-GGUF` | `UD-Q3_K_XL` | 13.1 GB | `/workspace/03_models/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q3_K_XL.gguf` |
 | Qwen3.6 35B-A3B (MoE) | `unsloth/Qwen3.6-35B-A3B-GGUF` | `UD-IQ4_XS` | 17.7 GB | `/workspace/03_models/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` |
 | zeta-2.1 8B (Zed's next-edit model; no chat) | `bluevoid-pl/zeta-2.1-GGUF` | `Q8_0` | 8.8 GB | `/workspace/03_models/models--bluevoid-pl--zeta-2.1-GGUF/snapshots/02b7158b9102ee781ed7dbb03f217b1d87c5350e/zeta-2.1-Q8_0.gguf` |
+| Qwen2.5-Coder 14B base (VS Code autocomplete) | `bartowski/Qwen2.5-Coder-14B-GGUF` | `Q6_K` | 12.1 GB | `/workspace/03_models/models--bartowski--Qwen2.5-Coder-14B-GGUF/snapshots/0e179a81290a5e9b04bb1b4f1badf79bc880b261/Qwen2.5-Coder-14B-Q6_K.gguf` |
+| Qwen2.5-Coder 7B base (faster autocomplete) | `ggml-org/Qwen2.5-Coder-7B-Q8_0-GGUF` | `Q8_0` | 8.1 GB | `/workspace/03_models/models--ggml-org--Qwen2.5-Coder-7B-Q8_0-GGUF/snapshots/bca77e0a8c88fc224882bcc404170c3ef17efacc/qwen2.5-coder-7b-q8_0.gguf` |
+| Codestral 22B v0.1 (FIM; Mistral Non-Production License) | `bartowski/Codestral-22B-v0.1-GGUF` | `Q4_K_M` | 13.3 GB | `/workspace/03_models/models--bartowski--Codestral-22B-v0.1-GGUF/snapshots/0e6abe14d6aeaf2c99d5dc9973205e8e38692d90/Codestral-22B-v0.1-Q4_K_M.gguf` |
 
 Ways to list or check them:
 ```bash
@@ -136,6 +139,9 @@ Measured on this machine (2026-10-28):
 | `qwen3.8-27b` (UD-Q3_K_XL, dense, all on GPU) | 67,840 (auto-fit) | ~15 GB | ~28.5 tok/s | ~150 tok/s on short prompts |
 | `qwen3.6-35b-a3b` (UD-IQ4_XS, MoE, ~16 layers' experts in RAM) | **262,144** | 14.8 GB (+ ~5 GB RAM) | ~38 tok/s | ~1,000 tok/s at 81k, ~780 tok/s at 249k |
 | `zeta-2.1-q8_0` (Q8_0, dense, all on GPU; measured 2026-12-19) | 32,768 (native max) | ~10 GB | ~46 tok/s | ~3,600 tok/s at 3.5k |
+| `qwen2.5-coder-14b-q6_k` (Q6_K, dense, all on GPU; 2026-12-19) | 32,768 (native max) | ~14.6 GB | ~32 tok/s | — (first suggestion after a swap: 8.7 s) |
+| `qwen2.5-coder-7b-q8_0` (Q8_0, dense, all on GPU; 2026-12-19) | 32,768 (native max) | — | ~53 tok/s | — |
+| `codestral-22b-v0.1-q4_k_m` (Q4_K_M, dense, all on GPU; 2026-12-19) | 16,640 (auto-fit) | ~14.9 GB | ~29 tok/s | — |
 
 Long-context check: a hidden fact was retrieved correctly from both an 81k-token and a 249k-token prompt. opencode re-sends the conversation each turn, but llama.cpp reuses the cached prefix, so only new tokens get processed. The first request after a model loads is slow (warm-up).
 
@@ -156,7 +162,7 @@ What `llm pull` does:
 3. It restarts the service, because the router only reads presets at startup.
 4. It asks the router to load the model. The router downloads it into `$LLAMA_CACHE` and loads it on the GPU, while `llm` prints download progress.
 5. If loading fails (bad quant name, out of memory), it removes the preset again and points you to the logs.
-6. If the GGUF has no chat template (`tokenizer.chat_template`), it adds `tags = no-chat` to the section. `tags` is llama-server's informational `--tags` option. `llm` then keeps the model out of opencode, and editor extensions reach it by name. This applies to Zed's zeta edit-prediction models and to FIM-only base models.
+6. If the GGUF has no chat template (`tokenizer.chat_template`), it adds `tags = no-chat` to the section. `tags` is llama-server's informational `--tags` option. `llm` then keeps the model out of opencode, and editor extensions reach it by name. This applies to Zed's zeta edit-prediction models and to FIM-only base models. A base model whose GGUF ships a chat template anyway gets the tag only by hand (`--set tags=no-chat`); detection never removes it.
 7. It runs `llm sync`.
 
 Service management:
@@ -224,8 +230,8 @@ llm remote rm qwen3-14b-q6_k --delete-files
 
 opencode can switch between all synced models with `/models`. Picking a different model makes darkserv swap it into VRAM, which takes ~20–30 s for the first request.
 
-### VS Code next edit (zeta-2.1)
-The AI Autocomplete extension uses the same tunnel and key (`~/.config/llama/darkserv.key`) to ask `zeta-2.1-q8_0` for next-edit suggestions. Setup steps are in [how.to.use.md](how.to.use.md#vs-code-next-edit-with-zeta-21-ai-autocomplete-extension). Its requests swap zeta onto the GPU like any other model.
+### VS Code autocomplete
+The AI Autocomplete extension uses the same tunnel and key (`~/.config/llama/darkserv.key`) to ask `qwen2.5-coder-14b-q6_k` for completions. Setup steps are in [how.to.use.md](how.to.use.md#vs-code-autocomplete-ai-autocomplete-extension). Its requests swap that model onto the GPU like any other model.
 
 ### Optional env vars
 | Var | Where | Default | Purpose |

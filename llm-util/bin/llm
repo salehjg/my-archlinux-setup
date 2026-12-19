@@ -461,8 +461,10 @@ def check_repo(repo, quant):
         return  # Hugging Face unreachable: let llama.cpp try
     if "siblings" not in info:
         return
-    ggufs = [s for s in info["siblings"]
-             if s["rfilename"].endswith(".gguf") and "mmproj" not in s["rfilename"].lower()]
+    # model files only: no vision projectors (mmproj) or multi-token-prediction drafts (mtp-)
+    ggufs = [s for s in info["siblings"] if s["rfilename"].endswith(".gguf")
+             and not s["rfilename"].rsplit("/", 1)[-1].lower().startswith(("mmproj", "mtp-"))
+             and "-mmproj" not in s["rfilename"].lower()]
     if not ggufs:
         origin, builds = gguf_builds(info)
         msg = (f"{repo} has no GGUF files, and llama.cpp only runs GGUF (safetensors, FP8, AWQ "
@@ -551,14 +553,15 @@ def cmd_pull(a):
           f" (model max {meta.get('n_ctx_train')})")
 
     # No chat template (Zed's zeta edit-prediction models, FIM-only base models): it can't
-    # chat, so keep it out of opencode. Editor extensions still reach it by name.
+    # chat, so keep it out of opencode. Editor extensions still reach it by name. Base models
+    # that ship a chat template anyway are tagged by hand: --set tags=no-chat (kept here).
     chat = gguf is None or gguf_kv(gguf, "tokenizer.chat_template") is not None
-    if chat == (NO_CHAT in preset_tags(cp, name)):
-        set_tag(cp, name, NO_CHAT, not chat)
+    if not chat and NO_CHAT not in preset_tags(cp, name):
+        set_tag(cp, name, NO_CHAT, True)
         save_presets(cp)
-    if not chat:
-        print(f"no chat template: tagged {NO_CHAT}, so opencode skips it; "
-              f"editor extensions reach it as model {name!r}")
+    if NO_CHAT in preset_tags(cp, name):
+        print(f"{'no chat template' if not chat else 'no-chat set by --set'}: tagged {NO_CHAT}, "
+              f"so opencode skips it; editor extensions reach it as model {name!r}")
     write_opencode(export_info(), LOCAL_URL, KEY_FILE)
 
 
