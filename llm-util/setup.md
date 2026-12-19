@@ -72,6 +72,7 @@ Update llama.cpp with `yay -Syu llama.cpp-cuda-aidock-bin`.
 |---|---|---|---|---|
 | Qwen3.8 27B | `unsloth/Qwen3.8-27B-GGUF` | `UD-Q3_K_XL` | 13.1 GB | `/workspace/03_models/models--unsloth--Qwen3.8-27B-GGUF/snapshots/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q3_K_XL.gguf` |
 | Qwen3.6 35B-A3B (MoE) | `unsloth/Qwen3.6-35B-A3B-GGUF` | `UD-IQ4_XS` | 17.7 GB | `/workspace/03_models/models--unsloth--Qwen3.6-35B-A3B-GGUF/snapshots/a483e9e6cbd595906af30beda3187c2663a1118c/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf` |
+| zeta-2.1 8B (Zed's next-edit model; no chat) | `bluevoid-pl/zeta-2.1-GGUF` | `Q8_0` | 8.8 GB | `/workspace/03_models/models--bluevoid-pl--zeta-2.1-GGUF/snapshots/02b7158b9102ee781ed7dbb03f217b1d87c5350e/zeta-2.1-Q8_0.gguf` |
 
 Ways to list or check them:
 ```bash
@@ -113,14 +114,14 @@ hf download unsloth/Qwen3.8-27B-GGUF --include "*UD-Q4_K_XL*"
 
 ## 6. How it runs now: router server + `llm` tool
 
-`llama-server` runs in **router mode** as a systemd user service. One server knows several models (listed in a preset file), loads one into VRAM when a request names it, and swaps it out when a request names a different one (`--models-max 1`). The `llm` script (`~/01_llm/bin/llm`, symlinked to `~/.local/bin/llm`) manages that list and writes opencode configs from it.
+`llama-server` runs in **router mode** as a systemd user service. One server knows several models (listed in a preset file), loads one into VRAM when a request names it, and swaps it out when a request names a different one (`--models-max 1`). The `llm` script (`~/01_llm/my-archlinux-setup/llm-util/bin/llm`, symlinked to `~/.local/bin/llm`) manages that list and writes opencode configs from it.
 
 ### Files
 
 | Path | What |
 |---|---|
-| `~/01_llm/bin/llm` | the tool (Python 3.9+, stdlib only). `llm -h` for help |
-| `~/.config/llama/models.ini` | router presets: `[*]` = defaults for all models, one `[name]` per model |
+| `~/01_llm/my-archlinux-setup/llm-util/bin/llm` | the tool (Python 3.9+, stdlib only). `llm -h` for help |
+| `~/.config/llama/models.ini` | router presets: `[*]` = defaults for all models, one `[name]` per model (`tags = no-chat`: not offered to opencode) |
 | `~/.config/llama/api-key` | API key (`chmod 600`). Clients fetch it over ssh |
 | `~/.config/llama/env` | `HF_TOKEN=…` for the service (`chmod 600`) |
 | `~/.config/systemd/user/llama-server.service` | runs `llm serve` |
@@ -134,6 +135,7 @@ Measured on this machine (2026-10-28):
 |---|---|---|---|---|
 | `qwen3.8-27b` (UD-Q3_K_XL, dense, all on GPU) | 67,840 (auto-fit) | ~15 GB | ~28.5 tok/s | ~150 tok/s on short prompts |
 | `qwen3.6-35b-a3b` (UD-IQ4_XS, MoE, ~16 layers' experts in RAM) | **262,144** | 14.8 GB (+ ~5 GB RAM) | ~38 tok/s | ~1,000 tok/s at 81k, ~780 tok/s at 249k |
+| `zeta-2.1-q8_0` (Q8_0, dense, all on GPU; measured 2026-12-19) | 32,768 (native max) | ~10 GB | ~46 tok/s | ~3,600 tok/s at 3.5k |
 
 Long-context check: a hidden fact was retrieved correctly from both an 81k-token and a 249k-token prompt. opencode re-sends the conversation each turn, but llama.cpp reuses the cached prefix, so only new tokens get processed. The first request after a model loads is slow (warm-up).
 
@@ -149,11 +151,13 @@ llm sync --default qwen3.8-27b                      # rewrite opencode provider,
 ```
 
 What `llm pull` does:
-1. It adds a `[name]` section to `models.ini`. The default name is derived from the repo and quant, e.g. `qwen3-14b-q6_k`.
-2. It restarts the service, because the router only reads presets at startup.
-3. It asks the router to load the model. The router downloads it into `$LLAMA_CACHE` and loads it on the GPU, while `llm` prints download progress.
-4. If loading fails (bad quant name, out of memory), it removes the preset again and points you to the logs.
-5. It runs `llm sync`.
+1. It asks the Hugging Face API about the repo, using `HF_TOKEN` from the environment or `~/.config/llama/env`. A repo without GGUF files is refused, with a list of GGUF builds of the same model. A missing or unknown quant is refused, with the repo's quants and sizes. If Hugging Face can't be reached, this check is skipped.
+2. It adds a `[name]` section to `models.ini`. The default name is derived from the repo and quant, e.g. `qwen3-14b-q6_k`.
+3. It restarts the service, because the router only reads presets at startup.
+4. It asks the router to load the model. The router downloads it into `$LLAMA_CACHE` and loads it on the GPU, while `llm` prints download progress.
+5. If loading fails (bad quant name, out of memory), it removes the preset again and points you to the logs.
+6. If the GGUF has no chat template (`tokenizer.chat_template`), it adds `tags = no-chat` to the section. `tags` is llama-server's informational `--tags` option. `llm` then keeps the model out of opencode, and editor extensions reach it by name. This applies to Zed's zeta edit-prediction models and to FIM-only base models.
+7. It runs `llm sync`.
 
 Service management:
 ```bash
@@ -199,7 +203,7 @@ Requirements: Python 3.9+, opencode, and `ssh <your-alias>` working to darkserv.
 
 ```bash
 mkdir -p ~/.local/bin
-scp <your-alias>:01_llm/bin/llm ~/.local/bin/llm && chmod +x ~/.local/bin/llm
+scp <your-alias>:.local/bin/llm ~/.local/bin/llm && chmod +x ~/.local/bin/llm   # scp copies the symlink's target
 llm sync <your-alias>     # writes ~/.config/opencode/opencode.json, baseURL = http://127.0.0.1:8080/v1
 llm opencode              # tunnel + opencode
 ```
@@ -219,6 +223,9 @@ llm remote rm qwen3-14b-q6_k --delete-files
 ```
 
 opencode can switch between all synced models with `/models`. Picking a different model makes darkserv swap it into VRAM, which takes ~20–30 s for the first request.
+
+### VS Code next edit (zeta-2.1)
+The AI Autocomplete extension uses the same tunnel and key (`~/.config/llama/darkserv.key`) to ask `zeta-2.1-q8_0` for next-edit suggestions. Setup steps are in [how.to.use.md](how.to.use.md#vs-code-next-edit-with-zeta-21-ai-autocomplete-extension). Its requests swap zeta onto the GPU like any other model.
 
 ### Optional env vars
 | Var | Where | Default | Purpose |

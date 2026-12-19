@@ -4,7 +4,9 @@
 On the server (the GPU machine):
   llm serve                         run the llama-server router (used by the systemd unit)
   llm pull REPO:QUANT [--name N] [--ctx N] [--set key=value ...]   (ctx: default auto-fit)
-                                    register a model, download it, test-load it, sync opencode
+                                    register a model, download it, test-load it, sync opencode.
+                                    `llm pull REPO` lists the repo's quants. A model without a
+                                    chat template (e.g. zeta) is tagged no-chat: opencode skips it
   llm rm NAME [--delete-files]      unregister a model (optionally delete its files)
   llm ls                            list registered models and their status
   llm sync [--default NAME]         point this machine's opencode at the local server
@@ -12,8 +14,7 @@ On the server (the GPU machine):
 
 On a client (any machine that can `ssh` to the server):
   llm sync SSH_HOST [--default NAME]
-                                    fetch the model list + key over ssh and write opencode config
-                                    (and ~/.continue/models/<server>.yaml if Continue is installed).
+                                    fetch the model list + key over ssh and write opencode config.
                                     SSH_HOST is whatever you type after `ssh` (alias from
                                     ~/.ssh/config, hostname, user@host). It is remembered, so
                                     later just run `llm sync`.
@@ -36,6 +37,7 @@ import argparse
 import configparser
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -53,7 +55,6 @@ KEY_FILE = CONF / "api-key"          # server's own key
 PRESETS = CONF / "models.ini"        # server's model list
 CLIENT = CONF / "client.json"        # client: remembered ssh host
 OPENCODE = Path(os.environ.get("LLM_OPENCODE", HOME / ".config/opencode/opencode.json")).expanduser()
-CONTINUE = HOME / ".continue/models"  # Continue extension: written only if ~/.continue exists
 PORT = int(os.environ.get("LLM_PORT", "8080"))
 TUNNEL_PORT = int(os.environ.get("LLM_TUNNEL_PORT", "8080"))
 BIND = "127.0.0.1"  # never expose the port; remote clients come in through an ssh tunnel
@@ -74,6 +75,13 @@ DEFAULTS = {
 }
 FALLBACK_CTX = 32768                 # only used for opencode limits before a model was ever loaded
 FITTED = CONF / "fitted.json"        # context size the server actually chose, per model
+ENV_FILE = CONF / "env"              # the service's environment (HF_TOKEN)
+HF_API = "https://huggingface.co/api"
+# Preset tag (llama-server --tags) for models without a chat template, such as Zed's zeta
+# edit-prediction models or FIM-only base models: opencode skips them.
+NO_CHAT = "no-chat"
+QUANT_RE = re.compile(r"(?:^|[-_.])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|F32|MXFP4[A-Z0-9_]*))"
+                      r"(?:-\d{5}-of-\d{5})?\.gguf$", re.I)
 
 
 def die(msg):
@@ -140,6 +148,18 @@ def save_presets(cp):
     tmp.replace(PRESETS)
 
 
+def preset_tags(cp, name):
+    return [t.strip() for t in cp.get(name, "tags", fallback="").split(",") if t.strip()]
+
+
+def set_tag(cp, name, tag, on):
+    tags = [t for t in preset_tags(cp, name) if t != tag] + ([tag] if on else [])
+    if tags:
+        cp.set(name, "tags", ",".join(tags))
+    else:
+        cp.remove_option(name, "tags")
+
+
 def restart_server():
     r = subprocess.run(["systemctl", "--user", "restart", SERVICE])
     if r.returncode != 0:
@@ -189,7 +209,7 @@ def export_info():
         "host": socket.gethostname(),
         "port": PORT,
         "key": KEY_FILE.read_text().strip() if KEY_FILE.exists() else None,
-        "models": [{"id": s, "ctx": model_ctx(cp, s, fitted)}
+        "models": [{"id": s, "ctx": model_ctx(cp, s, fitted), "chat": NO_CHAT not in preset_tags(cp, s)}
                    for s in cp.sections() if s != "*"],
     }
 
@@ -199,6 +219,8 @@ def export_info():
 def write_opencode(info, base_url, key_file, default=None):
     entries = {}
     for m in info["models"]:
+        if not m.get("chat", True):
+            continue  # no chat template (e.g. zeta): useless in opencode
         entries[m["id"]] = {
             "name": f"{m['id']} @ {info['host']}",
             "tool_call": True,
@@ -206,7 +228,7 @@ def write_opencode(info, base_url, key_file, default=None):
             "limit": {"context": m["ctx"], "output": min(8192, m["ctx"] // 4)},
         }
     if not entries:
-        die("server has no registered models")
+        die("server has no registered chat models")
     provider = info["host"]
 
     cfg = {}
@@ -226,45 +248,14 @@ def write_opencode(info, base_url, key_file, default=None):
     cur = cfg.get("model", "")
     if default:
         if default not in entries:
-            die(f"--default {default}: not on server ({', '.join(entries)})")
+            die(f"--default {default}: not a chat model on the server ({', '.join(entries)})")
         cfg["model"] = f"{provider}/{default}"
     elif not cur or (cur.startswith(provider + "/") and cur.split("/", 1)[1] not in entries):
         cfg["model"] = f"{provider}/{next(iter(entries))}"
     OPENCODE.parent.mkdir(parents=True, exist_ok=True)
     OPENCODE.write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"opencode: {provider} @ {base_url} -> {', '.join(entries)} (default {cfg['model']})")
-    write_continue(info, base_url, cfg["model"].removeprefix(provider + "/"))
     return info["models"], cfg["model"]
-
-
-# ---------- Continue (VS Code / JetBrains extension) ----------
-
-def write_continue(info, base_url, default):
-    """Write ~/.continue/models/<host>.yaml if Continue is installed. Continue loads every
-    file in that folder next to config.yaml, so the user's own config is never touched."""
-    if not CONTINUE.parent.is_dir():
-        return
-    q = json.dumps  # a JSON string is a valid YAML scalar: no escaping surprises
-    ordered = sorted(info["models"], key=lambda m: m["id"] != default)  # default first
-    lines = [f"# Managed by `llm sync`: rewritten on every sync. Holds the {info['host']} API key.",
-             f"name: {q(info['host'] + ' (llama.cpp)')}", "version: 1.0.0", "schema: v1", "models:"]
-    for m in ordered:
-        lines += [f"  - name: {q(m['id'] + ' @ ' + info['host'])}",
-                  "    provider: openai",
-                  f"    model: {q(m['id'])}",
-                  f"    apiBase: {q(base_url + '/v1')}",
-                  f"    apiKey: {q(info['key'] or '')}",
-                  "    roles: [chat, edit, apply]",
-                  "    capabilities: [tool_use]",
-                  "    defaultCompletionOptions:",
-                  f"      contextLength: {m['ctx']}",
-                  f"      maxTokens: {min(8192, m['ctx'] // 4)}"]
-    CONTINUE.mkdir(exist_ok=True)
-    path = CONTINUE / f"{info['host']}.yaml"
-    path.touch(mode=0o600, exist_ok=True)
-    path.chmod(0o600)
-    path.write_text("\n".join(lines) + "\n")
-    print(f"continue: {path}")
 
 
 # ---------- client helpers ----------
@@ -385,7 +376,7 @@ def find_gguf(repo, quant):
 
 
 def gguf_kv(path, suffix):
-    """Value of the first GGUF metadata key ending in `suffix` (scalars only), or None."""
+    """Value of the first GGUF metadata key ending in `suffix` (scalar or string), or None."""
     scalar = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?",
               10: "Q", 11: "q", 12: "d"}
     with open(path, "rb") as f:
@@ -416,20 +407,98 @@ def gguf_kv(path, suffix):
             (t,) = rd("I")
             if key.endswith(suffix) and t in scalar:
                 return rd(scalar[t])[0]
+            if key.endswith(suffix) and t == 8:
+                return string().decode("utf-8", "replace")
             skip(t)
     return None
 
 
+def hf_token():
+    """HF_TOKEN from the environment, else from the service's env file."""
+    if os.environ.get("HF_TOKEN"):
+        return os.environ["HF_TOKEN"]
+    try:
+        for line in ENV_FILE.read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() == "HF_TOKEN":
+                return v.strip().strip("'\"")
+    except OSError:
+        pass
+    return None
+
+
+def hf_api(path):
+    req = urllib.request.Request(f"{HF_API}/{path}")
+    token = hf_token()
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def gguf_builds(info):
+    """Most-downloaded GGUF repos made from the same model as `info` (a repo without GGUFs)."""
+    # a quantized repo (e.g. FP8 for vLLM) points at its original; GGUF builds hang off that
+    origin = next((t.split(":", 2)[2] for t in info.get("tags", [])
+                   if t.startswith("base_model:quantized:")), info["id"])
+    try:
+        found = hf_api(f"models?filter=base_model:quantized:{origin}&filter=gguf"
+                       "&sort=downloads&limit=6")
+    except (urllib.error.URLError, OSError, ValueError):
+        found = []
+    return origin, [m["id"] for m in found]
+
+
+def check_repo(repo, quant):
+    """Refuse, before anything changes, a repo:quant that llama.cpp can't load. Skipped offline."""
+    try:
+        info = hf_api(f"models/{repo}?blobs=true")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404):
+            die(f"{repo}: not found on Hugging Face (or private/gated and HF_TOKEN can't read it)")
+        return
+    except (urllib.error.URLError, OSError, ValueError):
+        return  # Hugging Face unreachable: let llama.cpp try
+    if "siblings" not in info:
+        return
+    ggufs = [s for s in info["siblings"]
+             if s["rfilename"].endswith(".gguf") and "mmproj" not in s["rfilename"].lower()]
+    if not ggufs:
+        origin, builds = gguf_builds(info)
+        msg = (f"{repo} has no GGUF files, and llama.cpp only runs GGUF (safetensors, FP8, AWQ "
+               "and GPTQ repos are for vLLM and similar).")
+        if builds:
+            msg += (f"\nGGUF builds of {origin}, most downloaded first:\n"
+                    + "".join(f"  {b}\n" for b in builds)
+                    + "`llm pull <one of them>` lists its quants.")
+        else:
+            msg += f"\nNo GGUF build of {origin} found; search huggingface.co/models?library=gguf"
+        die(msg)
+    if quant and any(quant.lower() in s["rfilename"].lower() for s in ggufs):
+        return
+    sizes = {}
+    for s in ggufs:
+        m = QUANT_RE.search(s["rfilename"].rsplit("/", 1)[-1])
+        if m:
+            sizes[m.group(1)] = sizes.get(m.group(1), 0) + s.get("size", 0)
+    listing = "".join(f"  {repo}:{q:<12} {n / 1e9:5.1f} GB\n"
+                      for q, n in sorted(sizes.items(), key=lambda kv: kv[1]))
+    die((f"{repo} has no {quant} file" if quant else "give the quant too")
+        + (f"; available:\n{listing.rstrip()}" if listing
+           else f"; files: {', '.join(s['rfilename'] for s in ggufs)}"))
+
+
 def cmd_pull(a):
-    if ":" not in a.repo:
-        die("give the quant too, e.g. unsloth/Qwen3-14B-GGUF:Q6_K")
-    repo, quant = a.repo.rsplit(":", 1)
+    repo, _, quant = a.repo.partition(":")
     if "/" not in repo or "mlx" in repo.lower():
         die(f"{a.repo!r} is not a Hugging Face GGUF repo. Give OWNER/REPO:QUANT, e.g. "
             "unsloth/Qwen3-14B-GGUF:Q6_K (Ollama tags like qwen3:14b and MLX models don't work "
             "with llama.cpp)")
     if on_client():
         return forward()
+    check_repo(repo, quant)
+    if not quant:
+        die("give the quant too, e.g. unsloth/Qwen3-14B-GGUF:Q6_K")
     name = a.name or (repo.split("/")[-1].removesuffix("-GGUF").removesuffix("-gguf")
                       + "-" + quant).lower()
     if any(c in name for c in ":/[]"):
@@ -461,11 +530,12 @@ def cmd_pull(a):
     print("downloading (if needed) and test-loading on the GPU ...")
     meta = load_and_wait(name, on_fail)
 
+    gguf = find_gguf(repo, quant)
+
     # Auto context: --fit keeps weights on the GPU and shrinks the context to make room.
     # Right for dense models (CPU layers are slow), wrong for MoE models: moving their
     # experts to CPU is cheap, so give them the model's full native context instead.
     if not a.ctx and meta.get("n_ctx_train") and meta.get("n_ctx", 0) < meta["n_ctx_train"]:
-        gguf = find_gguf(repo, quant)
         experts = gguf_kv(gguf, ".expert_count") if gguf else None
         if experts:
             print(f"MoE model ({experts} experts): using full context {meta['n_ctx_train']}, "
@@ -479,6 +549,16 @@ def cmd_pull(a):
     print(f"loaded: {meta.get('n_params', 0) / 1e9:.1f}B params, "
           f"{meta.get('size', 0) / 1e9:.1f} GB weights, ctx {meta.get('n_ctx')}"
           f" (model max {meta.get('n_ctx_train')})")
+
+    # No chat template (Zed's zeta edit-prediction models, FIM-only base models): it can't
+    # chat, so keep it out of opencode. Editor extensions still reach it by name.
+    chat = gguf is None or gguf_kv(gguf, "tokenizer.chat_template") is not None
+    if chat == (NO_CHAT in preset_tags(cp, name)):
+        set_tag(cp, name, NO_CHAT, not chat)
+        save_presets(cp)
+    if not chat:
+        print(f"no chat template: tagged {NO_CHAT}, so opencode skips it; "
+              f"editor extensions reach it as model {name!r}")
     write_opencode(export_info(), LOCAL_URL, KEY_FILE)
 
 
@@ -513,6 +593,7 @@ def cmd_ls(_):
     if not rows:
         print("no models registered; `llm pull REPO:QUANT`")
     fitted = load_fitted()
+    cp = load_presets()
     for m in rows:
         args = m["status"].get("args", [])
         n_ctx = m.get("meta", {}).get("n_ctx")
@@ -520,8 +601,10 @@ def cmd_ls(_):
             record_fitted(m["id"], n_ctx)  # keep opencode limits in step with what fit chose
         ctx = arg_value(args, "--ctx-size") or n_ctx or fitted.get(m["id"])
         ctx = f"{ctx}" if ctx else "auto"
+        no_chat = cp.has_section(m["id"]) and NO_CHAT in preset_tags(cp, m["id"])
         print(f"{m['id']:28} {m['status']['value']:9} ctx={ctx:7}"
-              f" {arg_value(args, '--hf-repo') or arg_value(args, '--model') or ''}")
+              f" {arg_value(args, '--hf-repo') or arg_value(args, '--model') or ''}"
+              + (f" [{NO_CHAT}]" if no_chat else ""))
 
 
 def cmd_sync(a):
@@ -536,7 +619,8 @@ def cmd_sync(a):
         print("\nmodels:")
         for m in models:
             mark = "*" if current.endswith("/" + m["id"]) else " "
-            print(f" {mark} {m['id']:<32} ctx {m['ctx']:,}")
+            print(f" {mark} {m['id']:<32} ctx {m['ctx']:,}"
+                  + ("" if m.get("chat", True) else "  (no chat: for editor extensions)"))
         print("\n(* = opencode default)  change it with: llm sync --default NAME")
 
 
